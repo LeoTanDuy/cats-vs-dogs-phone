@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Cats vs Dogs</title>
+<style>
+/* Answer pad for one team. Colours/shapes match the tiles on the projector: ▲ red · ◆ blue · ● orange · ■ green.
+   Wi-Fi (app): opened from the app's own server, state is pushed over SSE.
+   Internet (?room=…&k=…): this file is hosted on the web; it joins the game page peer-to-peer over WebRTC (PeerJS). */
+:root{--A:#ff6b6b;--B:#4dabf7;--C:#f59f00;--D:#40c057;--ink:#3b2f4a}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%}
+body{font:18px/1.4 system-ui,sans-serif;color:var(--ink);background:#fff4e6;display:flex;flex-direction:column;padding:12px 16px 16px;gap:12px;-webkit-user-select:none;user-select:none;touch-action:manipulation}
+h1{margin:0;font-size:28px;text-align:center}
+#st{text-align:center;font-weight:700;min-height:1.4em}
+#pad{flex:1;display:grid;grid-template-columns:1fr 1fr;gap:12px}
+#pad button{border:0;border-radius:24px;color:#fff;font-size:64px;box-shadow:inset 0 -8px 0 #0002,0 6px 0 #0003;min-height:120px}
+#pad button:active{transform:translateY(4px);box-shadow:inset 0 -4px 0 #0002}
+#pad button:disabled{opacity:.3}
+#pad button.sent{opacity:1;outline:6px solid var(--ink);outline-offset:-6px}
+.b0{background:var(--A)}.b1{background:var(--B)}.b2{background:var(--C)}.b3{background:var(--D)}
+#pick{display:grid;gap:12px;flex:1}
+#pick a{display:grid;place-items:center;border-radius:24px;font-size:28px;font-weight:800;text-decoration:none;color:#fff}
+#pick a[href$=cat]{background:#f76707}#pick a[href$=dog]{background:#7048e8}
+</style>
+</head>
+<body>
+<h1 id="hd">Cats vs Dogs</h1>
+<div id="st" role="status"></div>
+<div id="pick" hidden><a href="?team=cat"></a><a href="?team=dog"></a></div>
+<div id="pad" hidden></div>
+<script>
+const P=new URLSearchParams(location.search), team=P.get('team'), room=P.get('room'), $=s=>document.querySelector(s);
+const TX={
+  vi:{conn:'Đang kết nối…',pick:'Con ở phe nào?',left:'Phe TRÁI',right:'Phe PHẢI',go:'👉 Chọn đáp án!',sent:'✅ Đã gửi!',next:'⏳ Chờ câu sau…',wait:'⏳ Chờ câu hỏi…',
+      lostWifi:'⚠️ Mất kết nối – kiểm tra cùng Wi‑Fi',lost:'⚠️ Mất kết nối – đang nối lại…',expired:'⌛ Mã QR đã hết hạn. Quét lại mã mới trên màn hình nhé!',noNet:'⚠️ Không kết nối được. Kiểm tra mạng rồi quét lại mã QR.',opt:'Đáp án'},
+  en:{conn:'Connecting…',pick:'Which team are you on?',left:'LEFT team',right:'RIGHT team',go:'👉 Pick an answer!',sent:'✅ Sent!',next:'⏳ Wait for the next one…',wait:'⏳ Waiting for a question…',
+      lostWifi:'⚠️ Disconnected – check you are on the same Wi‑Fi',lost:'⚠️ Disconnected – reconnecting…',expired:'⌛ This QR code has expired. Scan the new one on the screen!',noNet:'⚠️ Could not connect. Check the internet and scan the QR code again.',opt:'Answer'}};
+let st={}, sentN=-1, sentI=-1, lang=P.get('lang')||(navigator.language||'').slice(0,2), send=()=>{};
+const t=k=>(TX[lang]||TX.vi)[k];
+const status=s=>$('#st').textContent=s;
+status(t('conn'));
+if(team!=='cat'&&team!=='dog'){ $('#pick').hidden=false; status(t('pick')); $('#pick').children[0].textContent='🐱 '+t('left'); $('#pick').children[1].textContent='🐶 '+t('right') }
+else{
+  $('#pad').hidden=false;
+  $('#pad').innerHTML=['▲','◆','●','■'].map((s,i)=>`<button class="b${i}" data-i="${i}" aria-label="${t('opt')} ${i+1}" disabled>${s}</button>`).join('');
+  $('#pad').onclick=e=>{
+    const b=e.target.closest('button'); if(!b||b.disabled) return;
+    sentN=st.n; sentI=+b.dataset.i; render();
+    navigator.vibrate&&navigator.vibrate(40);
+    send({type:'press',team,idx:sentI,n:st.n});
+  };
+  room?online():wifi();
+}
+function render(){
+  if(st.lang) lang=st.lang;
+  const names=st.names||{}, emo=st.emo||{};
+  $('#hd').textContent=`${emo[team]||''} ${names[team]||''}`.trim()||'Cats vs Dogs';
+  const open=st.phase==='ask'&&!(st.tried||{})[team]&&sentN!==st.n;
+  [...$('#pad').children].forEach((b,i)=>{ b.disabled=!open||i>=(st.opts||4); b.classList.toggle('sent',sentN===st.n&&sentI===i) });
+  status(open?t('go'):sentN===st.n?t('sent'):st.phase==='ask'?t('next'):t('wait'));
+}
+// Wi-Fi: the app's server pushes every state change (no polling delay)
+function wifi(){
+  send=p=>fetch('/api/press',{method:'POST',body:JSON.stringify(p)}).catch(()=>status(t('lostWifi')));
+  const es=new EventSource('/api/phone-events');
+  es.onmessage=e=>{ try{ st=JSON.parse(e.data); render() }catch(_){} };
+  es.onerror=()=>status(t('lostWifi')); // EventSource reconnects by itself
+}
+// Internet: peer-to-peer data channel to the game page. The QR's key k is only valid ~60 s; after the
+// first join the game hands out a ticket so a phone that slept can rejoin without a new scan.
+function online(){
+  const s=document.createElement('script'); s.src='https://cdn.jsdelivr.net/npm/peerjs@1.5.5/dist/peerjs.min.js';
+  s.onerror=()=>status(t('noNet')); s.onload=connect; document.head.append(s);
+  const key='cvd-ticket-'+room;
+  let peer, conn, timer;
+  send=p=>conn&&conn.open?conn.send(p):status(t('lost'));
+  function go(){
+    conn=peer.connect(room,{reliable:true});
+    conn.on('open',()=>conn.send({type:'hello',team,k:P.get('k'),ticket:sessionStorage.getItem(key)}));
+    conn.on('data',d=>{
+      if(d.type==='welcome') sessionStorage.setItem(key,d.ticket);
+      else if(d.type==='denied'){ status(t('expired')); const c=conn; conn=null; c.close() }
+      else if(d.type==='state'){ st=d.state; render() }
+    });
+    conn.on('close',()=>{ if(!conn) return; conn=null; status(t('lost')); clearTimeout(timer); timer=setTimeout(retry,1500) });
+  }
+  const retry=()=>{ if(conn) return; if(peer.disconnected) peer.reconnect(); peer.open?go():setTimeout(retry,1000) };
+  function connect(){
+    peer=new Peer();
+    peer.on('error',e=>{ if(e.type==='peer-unavailable'){ conn=null; status(t('noNet')) } });
+    peer.on('open',()=>{ if(!conn) go() });
+  }
+  // phones drop the connection when the screen locks: rejoin with the ticket when it wakes
+  document.addEventListener('visibilitychange',()=>{ if(!document.hidden&&peer&&!conn&&sessionStorage.getItem(key)) retry() });
+}
+</script>
+</body>
+</html>
